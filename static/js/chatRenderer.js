@@ -401,6 +401,7 @@ const TOOL_NARRATION_RE = /(?:The (?:result|output) shows?:?\s*)?-?\s*(?:stdout|
 // Model info: pricing (per 1M tokens) + context window length
 const MODEL_INFO = {
   // --- Anthropic ---
+  'claude-opus-5-6':      { input: 4.00,  output: 20.00, ctx: 1000000 },
   'claude-sonnet-4-5':    { input: 3.00,  output: 15.00, ctx: 200000 },
   'claude-sonnet-4-6':    { input: 3.00,  output: 15.00, ctx: 200000 },
   'claude-sonnet-4':      { input: 3.00,  output: 15.00, ctx: 200000 },

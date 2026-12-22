@@ -4,6 +4,7 @@ import asyncio
 import time
 import json
 import logging
+import re
 import hashlib
 import threading
 from fastapi import HTTPException
@@ -150,6 +151,7 @@ def _set_cached_response(cache_key: str, response: str) -> None:
 # ── Anthropic native API adapter ──
 
 ANTHROPIC_MODELS = [
+    "claude-opus-5-6",
     "claude-opus-4-20250514", "claude-opus-4",
     "claude-sonnet-4-20250514", "claude-sonnet-4", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5",
     "claude-haiku-4-20250514", "claude-haiku-4", "claude-haiku-3-5-20241022", "claude-haiku-3-5",
@@ -411,12 +413,18 @@ def _uses_max_completion_tokens(model: str) -> bool:
 # the API use its required default. (gpt-4.5 is intentionally excluded — it is
 # not a reasoning model and accepts temperature normally.)
 _FIXED_TEMPERATURE_MODELS = ("o1", "o3", "o4", "gpt-5")
+# Claude 5 models and Opus 4.7/4.8 reject temperature too. Dated 4.0 ids such as
+# claude-opus-4-20250514 must not match.
+_CLAUDE_5_RE = re.compile(r"claude-[a-z]+-5(?!\d)")
+_CLAUDE_FIXED_TEMPERATURE_RE = re.compile(r"claude-(?:[a-z]+-5|opus-4[-.][78])(?!\d)")
 
 def _restricts_temperature(model: str) -> bool:
     """Check if a model rejects any non-default temperature."""
     if not model:
         return False
     m = model.lower()
+    if _CLAUDE_FIXED_TEMPERATURE_RE.search(m):
+        return True
     return any(m.startswith(p) or f"/{p}" in m for p in _FIXED_TEMPERATURE_MODELS)
 
 # Models that support structured thinking — may output </think> without opening tag
@@ -518,6 +526,18 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
         "max_tokens": max_tokens if max_tokens and max_tokens > 0 else 4096,
         "temperature": temperature,
     }
+    if _restricts_temperature(model):
+        payload.pop("temperature")
+    if _CLAUDE_5_RE.search((model or "").lower()):
+        # Claude 5 models think by default and thinking counts toward max_tokens, so a
+        # caller's cap (some are 5-200 tokens) needs headroom or the reply is empty.
+        if max_tokens and max_tokens > 0:
+            payload["max_tokens"] = min(max_tokens + 4096, 128000)
+            effort = "low" if max_tokens <= 1024 else "medium"
+        else:
+            payload["max_tokens"] = 64000 if stream else 16000
+            effort = "medium"
+        payload["output_config"] = {"effort": effort}
     if system_parts:
         system_text = "\n\n".join(system_parts)
         # Send `system` as a structured text block so we can attach a prompt-cache
@@ -560,6 +580,20 @@ def _build_anthropic_headers(headers):
             else:
                 h[k] = v
     return h
+
+def _anthropic_stop_error(stop_reason, has_text: bool, has_tools: bool = False) -> Optional[str]:
+    """Return an error message when a 200 response has no usable reply, else None."""
+    if stop_reason == "refusal":
+        return "Claude declined this request. Rephrase it or switch models."
+    if stop_reason in ("max_tokens", "model_context_window_exceeded") and (has_tools or not has_text):
+        return "Claude hit the token limit before it finished the reply."
+    return None
+
+def _raise_on_anthropic_stop(data: dict) -> None:
+    """Raise before a refused or empty reply is cached, so fallback models can run."""
+    err = _anthropic_stop_error(data.get("stop_reason"), bool(_parse_anthropic_response(data)))
+    if err:
+        raise HTTPException(502, err)
 
 def _parse_anthropic_response(data: dict) -> str:
     """Extract text from an Anthropic response.
@@ -854,6 +888,8 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
     if not r.is_success:
         raise HTTPException(502, f"Upstream {target_url} -> {r.status_code}: {r.text}")
     data = r.json()
+    if provider == "anthropic":
+        _raise_on_anthropic_stop(data)
     try:
         if provider == "anthropic":
             response = _parse_anthropic_response(data)
@@ -991,6 +1027,8 @@ async def llm_call_async(
             logger.info(f"LLM async call to {target_url} succeeded in {duration:.2f}s (attempt {attempt})")
             _clear_host_dead(target_url)
             data = r.json()
+            if provider == "anthropic":
+                _raise_on_anthropic_stop(data)
             try:
                 if provider == "anthropic":
                     response = _parse_anthropic_response(data)
@@ -1149,6 +1187,8 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
         _anth_tool_blocks: Dict[int, Dict] = {}
         _anth_block_idx = -1
         _anth_block_type = ""
+        _anth_stop_reason = None
+        _anth_has_text = False
         try:
             client = _get_http_client()
             async with client.stream('POST', target_url, json=payload, headers=h, timeout=stream_timeout) as r:
@@ -1183,6 +1223,7 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                             if delta_type == "text_delta":
                                 text = delta.get("text") or ""
                                 if text:
+                                    _anth_has_text = True
                                     yield f'data: {json.dumps({"delta": text})}\n\n'
                             elif delta_type == "input_json_delta":
                                 # Accumulate tool arguments JSON
@@ -1207,9 +1248,14 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                                 )
                         elif evt == "message_delta":
                             _anth_output_tokens = j.get("usage", {}).get("output_tokens", 0)
+                            _anth_stop_reason = (j.get("delta") or {}).get("stop_reason") or _anth_stop_reason
                         elif evt == "message_stop":
+                            # A refused or cut-off turn can hold a partial tool call; never run it.
+                            _stop_err = _anthropic_stop_error(_anth_stop_reason, _anth_has_text, bool(_anth_tool_blocks))
+                            if _stop_err:
+                                yield f'event: error\ndata: {json.dumps({"error": _stop_err, "status": 502})}\n\n'
                             # Emit accumulated tool calls in OpenAI-compatible format
-                            if _anth_tool_blocks:
+                            elif _anth_tool_blocks:
                                 calls = []
                                 for idx in sorted(_anth_tool_blocks):
                                     tb = _anth_tool_blocks[idx]

@@ -192,6 +192,7 @@ _PROVIDER_CURATED = {
         "gpt-image-1.5", "gpt-image-1", "dall-e-3", "tts-1", "whisper-1",
     ],
     "anthropic": [
+        "claude-opus-5-6",
         "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
         "claude-sonnet-4-5", "claude-haiku-3-5",
     ],
