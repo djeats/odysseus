@@ -24,7 +24,7 @@ user blocks. Text, thinking, signatures, server-tool blocks, and tool calls are
 typed content rather than OpenAI roles/fields. Preserve block IDs/signatures
 needed for continuation.
 
-Sampling and thinking support can be version/model specific. The Opus 4.7+ sampling omission is a model-scoped runtime observation, not an Anthropic-wide rule. Runtime version parsing accepts explicit major/minor IDs and later major-only IDs such as `claude-opus-5`, treats a missing minor as `.0`, caps both components so date stamps cannot be misread as versions, and keeps legacy Claude 3 Opus sampling intact. Anthropic-compatible proxies are Anthropic dialect only when configured or their exact payload/endpoint shape proves it (#3110).
+Sampling and thinking support can be version/model specific. The sampling omission (Opus 4.7+, and version 5+ of the other families) is a model-scoped runtime observation, not an Anthropic-wide rule. Version 5+ models also think by default, and thinking counts toward `max_tokens`, so the builder adds output headroom and sends an explicit `output_config.effort`. Non-streaming replies that were refused, or cut off before any text, raise an error and are not cached. Runtime version parsing accepts explicit major/minor IDs and later major-only IDs such as `claude-opus-5`, treats a missing minor as `.0`, caps both components so date stamps cannot be misread as versions, and keeps legacy Claude 3 Opus sampling intact. Anthropic-compatible proxies are Anthropic dialect only when configured or their exact payload/endpoint shape proves it (#3110).
 
 ## Fallback And Safety
 

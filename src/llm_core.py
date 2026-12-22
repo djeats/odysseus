@@ -1195,6 +1195,7 @@ def _set_cached_response(
 # ── Anthropic native API adapter ──
 
 ANTHROPIC_MODELS = [
+    "claude-opus-5-6",
     "claude-opus-4-20250514", "claude-opus-4",
     "claude-sonnet-4-20250514", "claude-sonnet-4", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5",
     "claude-haiku-4-20250514", "claude-haiku-4", "claude-haiku-3-5-20241022", "claude-haiku-3-5",
@@ -2319,38 +2320,39 @@ def _omit_temperature(provider: str, model: str) -> bool:
     )
 
 
-# Anthropic removed the sampling parameters (temperature, top_p, top_k) starting
-# with Claude Opus 4.7. On Opus 4.7 and later, sending `temperature` at all —
-# even 0.0 — returns HTTP 400. Earlier Claude models (Opus 4.6 and below, every
-# Sonnet/Haiku) still accept temperature in [0.0, 1.0], so the omission must be
-# version-gated rather than applied to all `claude-*` models.
-def _anthropic_rejects_temperature(model: str) -> bool:
-    """Check if a native-Anthropic model rejects the temperature field (Opus 4.7+)."""
+def _claude_version(model: str) -> Optional[tuple]:
+    """Return (family, major, minor) for a family-first Claude id, else None."""
     if not isinstance(model, str) or not model:
-        return False
-    # `(?<![a-z])` anchors "opus" to a word boundary so a substring match like
-    # `oct-opus`/`octopus-4-8` can't be read as Opus (it would otherwise strip
-    # temperature). Both version components are capped at 1-2 digits and forbid a
+        return None
+    # `(?<![a-z])` anchors the family to a word boundary so `octopus-4-8` can't be
+    # read as Opus. Both version components are capped at 1-2 digits and forbid a
     # trailing digit, so an 8-digit date can never be read as a version number:
-    # `claude-opus-4-20250514` (Opus 4.0) parses as major-only rather than reading
-    # `20250514` as a giant minor, and `claude-3-opus-20240229` (legacy Claude 3
-    # Opus, date directly after "opus-") fails to match at all rather than reading
-    # the date as a giant major. Dated 4.7+ snapshots (`claude-opus-4-7-20260201`)
-    # keep their explicit minor and are still matched.
-    #
-    # The minor is optional and a missing minor reads as `.0`, so major-only ids
-    # like `claude-opus-5` are correctly treated as >= 4.7 (issue #5753). Without
-    # this, every Opus 5 call kept `temperature` and failed with HTTP 400 — visible
-    # only on paths that pass a temperature, e.g. scheduled tasks inheriting
-    # `stream_agent_loop`'s 0.3 default, which returned empty responses.
+    # `claude-opus-4-20250514` parses as 4.0, and `claude-3-opus-20240229` fails to
+    # match at all. A missing minor reads as `.0`, so `claude-opus-5` is 5.0 (#5753).
     match = re.search(
-        r"(?<![a-z])opus[-_]?(\d{1,2})(?!\d)(?:[-_.](\d{1,2})(?!\d))?", model.lower()
+        r"(?<![a-z])(opus|sonnet|haiku|fable|mythos)[-_]?(\d{1,2})(?!\d)(?:[-_.](\d{1,2})(?!\d))?",
+        model.lower(),
     )
-    if not match:
+    return (match.group(1), int(match.group(2)), int(match.group(3) or 0)) if match else None
+
+
+# Anthropic removed the sampling parameters (temperature, top_p, top_k) in Claude
+# Opus 4.7 and in version 5 of the other families. Sending `temperature` to those
+# models returns HTTP 400, and paths that pass one (e.g. scheduled tasks inheriting
+# `stream_agent_loop`'s 0.3 default) then show an empty response. Earlier models
+# still accept it, so the omission is version-gated.
+def _anthropic_rejects_temperature(model: str) -> bool:
+    """Check if a native-Anthropic model rejects the temperature field."""
+    version = _claude_version(model)
+    if not version:
         return False
-    major = int(match.group(1))
-    minor = int(match.group(2)) if match.group(2) else 0
-    return (major, minor) >= (4, 7)
+    return version[1:] >= ((4, 7) if version[0] == "opus" else (5, 0))
+
+
+def _anthropic_thinks_by_default(model: str) -> bool:
+    """Check if a Claude model thinks when the request does not ask for it (Claude 5)."""
+    version = _claude_version(model)
+    return bool(version) and version[1] >= 5
 
 # Reasoning effort level sent to Mistral thinking-capable models. Mistral's
 # API accepts "high", "medium", "low", "none" — see
@@ -2515,10 +2517,19 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
         "messages": chat_messages,
         "max_tokens": max_tokens if max_tokens and max_tokens > 0 else 4096,
     }
-    # Opus 4.7+ removed the sampling parameters — sending `temperature` (even 0.0)
-    # returns HTTP 400. Omit it for those models; older Claude models still take it.
+    # Newer Claude models return HTTP 400 for `temperature` (even 0.0). Omit it for
+    # those models; older Claude models still take it.
     if not _anthropic_rejects_temperature(model):
         payload["temperature"] = temperature
+    if _anthropic_thinks_by_default(model):
+        # Thinking counts toward max_tokens, so a caller's cap (some are 5-200
+        # tokens) needs headroom or the reply comes back empty (issue #7435).
+        if max_tokens and max_tokens > 0:
+            payload["max_tokens"] = max(max_tokens, min(max_tokens + 4096, 128000))
+        else:
+            payload["max_tokens"] = 64000 if stream else 16000
+        small_cap = 0 < (max_tokens or 0) <= 1024
+        payload["output_config"] = {"effort": "low" if small_cap else "medium"}
     if system_parts:
         system_text = "\n\n".join(system_parts)
         # Send `system` as a structured text block so we can attach a prompt-cache
@@ -2575,6 +2586,26 @@ def _parse_anthropic_response(data: dict) -> str:
         for block in data.get("content", [])
         if isinstance(block, dict) and block.get("type") == "text"
     )
+
+
+def _raise_on_unusable_anthropic_response(data) -> None:
+    """Raise when an HTTP 200 reply was refused, or cut off before any text.
+
+    Call it before the response is cached: an empty string is otherwise stored
+    and returned as a successful answer.
+    """
+    if not isinstance(data, dict):
+        return
+    reason = data.get("stop_reason")
+    if reason == "refusal":
+        raise _FallbackIneligibleHTTPException(
+            502, "Claude declined this request. Rephrase it or choose another model."
+        )
+    if (reason in ("max_tokens", "model_context_window_exceeded")
+            and not _parse_anthropic_response(data)):
+        raise _FallbackIneligibleHTTPException(
+            502, "Claude reached the token limit before it wrote a reply."
+        )
 
 
 def _as_content_blocks(content) -> List[Dict]:
@@ -3041,6 +3072,8 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: Optional[f
     if not r.is_success:
         raise HTTPException(502, f"Upstream {target_url} -> {r.status_code}: {r.text}")
     data = r.json()
+    if provider == "anthropic":
+        _raise_on_unusable_anthropic_response(data)
     try:
         if provider == "anthropic":
             response = _parse_anthropic_response(data)
@@ -3477,6 +3510,8 @@ async def llm_call_async(
                 else:
                     detail = str(provider_error)
                 raise HTTPException(status, detail or "Upstream request failed")
+            if provider == "anthropic":
+                _raise_on_unusable_anthropic_response(data)
             try:
                 reported_model = data.get("model") if isinstance(data, dict) else None
                 actual_model = (
